@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""pens-ports — pitchfork port map + conflict detector (read-only).
+Claims = port/ports in pitchfork.toml daemons ([daemons.X] port=, env *PORT*, ready_/health_ urls, --port N in run).
+Listeners = ss -ltnpH, attributed to pitchfork daemons via pid ancestry.
+free = not listening, not claimed in any pitchfork.toml, not named in the ports.env/ports.json SSOTs.
+Usage: pens-ports [--json] [--all] [--range 25000-25999]
+Exit 1 when conflicts exist."""
+import json, os, re, subprocess, sys, glob, tomllib
+J = "--json" in sys.argv; ALL = "--all" in sys.argv
+lo, hi = 25100, 25299
+if "--range" in sys.argv:
+    lo, hi = map(int, sys.argv[sys.argv.index("--range")+1].split("-"))
+H = os.path.expanduser("~"); PENS = f"{H}/pens"
+def sh(c): return subprocess.run(c, shell=True, capture_output=True, text=True).stdout
+pf = json.loads(sh("pitchfork list --json") or "[]")
+# config files
+files = set(glob.glob(f"{PENS}/*/pitchfork.toml")) | set(glob.glob(f"{PENS}/pitchfork.toml"))
+try:
+    g = tomllib.load(open(f"{H}/.config/pitchfork/config.toml","rb"))
+    for ns in g.get("namespaces", {}).values():
+        for c in ns.get("config", []): files.add(c)
+except Exception: pass
+for f in list(files):
+    files |= set(glob.glob(os.path.join(os.path.dirname(f), "pitchfork.d", "*.toml")))
+def ports_in(s): return [int(p) for p in re.findall(r"(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1?\]):(\d{2,5})", str(s))]
+claims = {}  # port -> list of dict(daemon, file, via)
+def add(port, d, f, via): claims.setdefault(port, []).append(dict(daemon=d, file=f.replace(H, "~"), via=via))
+cfg_daemons = {}
+for f in sorted(files):
+    try: t = tomllib.load(open(f, "rb"))
+    except Exception as e: continue
+    base = os.path.basename(os.path.dirname(f)) if not f.endswith("pitchfork.d") else ""
+    for name, d in (t.get("daemons") or {}).items():
+        did = f"{os.path.relpath(f, PENS).split('/')[0]}:{name}"
+        cfg_daemons[did] = f
+        p = d.get("port"); 
+        for x in ([p] if isinstance(p, int) else (p or [])):
+            if isinstance(x, int): add(x, did, f, "port")
+        for k, v in (d.get("env") or {}).items():
+            if re.search(r"ADDR$", k) and re.fullmatch(r"[\w.\[\]:]*:(\d{2,5})", str(v)) and not str(v).startswith("http"): add(int(str(v).rsplit(":", 1)[1]), did, f, f"env.{k}")
+            if re.search(r"PORT$", k) and str(v).isdigit(): add(int(v), did, f, f"env.{k}")
+        for k in ("ready_http", "ready_tcp", "health_http"):
+            v = d.get(k); v = v.get("url") if isinstance(v, dict) else v
+            for x in ports_in(v or ""): add(x, did, f, k)
+        for x in re.findall(r"--port[= ](\d{2,5})", d.get("run", "")): add(int(x), did, f, "run --port")
+# listeners
+pidinfo = {}
+for l in sh("ps -eo pid=,ppid=").split():
+    pass
+pp = {}
+for line in sh("ps -eo pid=,ppid=").splitlines():
+    a = line.split()
+    if len(a) == 2: pp[int(a[0])] = int(a[1])
+pf_by_pid = {d["pid"]: d["id"] for d in pf if d.get("pid")}
+dock = {}
+for line in sh("docker ps -q 2>/dev/null | xargs -r docker inspect -f '{{.State.Pid}} {{.Name}}' 2>/dev/null").splitlines():
+    a = line.split()
+    if len(a) == 2: dock[int(a[0])] = a[1].lstrip("/")
+def owner(pid):
+    seen = 0
+    while pid and pid in pp and seen < 30:
+        if pid in pf_by_pid: return pf_by_pid[pid]
+        if pid in dock:  # container init -> daemon whose name == container name
+            for did in pf_by_pid.values():
+                if did.split("/")[1] == dock[pid]: return did
+        pid = pp[pid]; seen += 1
+    return None
+listen = {}
+for line in sh("ss -ltnpH").splitlines():
+    a = line.split()
+    if len(a) < 4: continue
+    port = int(a[3].rsplit(":", 1)[1]); addr = a[3].rsplit(":", 1)[0]
+    m = re.search(r'\("([^"]+)",pid=(\d+)', line)
+    pid = int(m.group(2)) if m else None
+    e = listen.setdefault(port, dict(addrs=set(), proc=m.group(1) if m else "?", pid=pid, pf=owner(pid) if pid else None))
+    e["addrs"].add(addr)
+    # keep first known pid
+    if e["pid"] is None and pid: e.update(proc=m.group(1), pid=pid, pf=owner(pid))
+for p in listen.values(): p["addrs"] = sorted(p["addrs"])
+pfstat = {d["id"]: d for d in pf}
+def match(did, pfid):  # did like "flux:beast" vs pitchfork id flux/beast ; fall back to name match
+    n = did.split(":")[1]
+    return pfid is not None and pfid.split("/")[1] == n
+OWN = lambda v: v in ("port", "run --port") or v.startswith("env.")
+owned_by = {}  # daemon -> has any ownership claim
+for cl in claims.values():
+    for c in cl:
+        if OWN(c["via"]): owned_by[c["daemon"]] = True
+def isrunning(did):
+    n = did.split(":")[1]; ns = did.split(":")[0]
+    return any(d["status"] == "running" and d["id"].split("/")[1] == n for d in pf)
+conf = []; refs = []
+for port, cl in sorted(claims.items()):
+    # ownership claims; probe-only claims count only for daemons with no ownership claim at all
+    oc = [c for c in cl if OWN(c["via"]) or not owned_by.get(c["daemon"])]
+    names = sorted({c["daemon"] for c in oc})
+    # (a) two different daemons claim one port (same daemon via several keys is fine)
+    strong = sorted({c["daemon"] for c in oc if OWN(c["via"])})
+    if len(strong) > 1: conf.append(dict(kind="double-claim", port=port, daemons=strong, detail=oc))
+    elif len(names) > 1: refs.append(dict(kind="shared-probe", port=port, claimants=names, holder="(probes only)", holder_pitchfork=None))
+    # (b) claimed port held by a process outside that daemon's tree (docker containers matched by name)
+    L = listen.get(port)
+    if L and oc and not any(match(c["daemon"], L["pf"]) for c in oc):
+        hard = [c for c in oc if c["via"] == "port" or not isrunning(c["daemon"])]
+        rec = dict(kind="foreign-holder", port=port, claimants=names, holder=f'{L["proc"]}[{L["pid"]}]', holder_pitchfork=L["pf"], detail=oc)
+        (conf if hard else refs).append(dict(rec, kind=rec["kind"] if hard else "dependency-ref"))
+# (c) running pitchfork daemon with declared port not listening
+down = []
+for d in pf:
+    if d["status"] == "running" and d.get("port"):
+        for p in d["port"]:
+            if p not in listen: down.append(dict(kind="declared-not-listening", daemon=d["id"], port=p))
+reserved = set()
+for f in (f"{PENS}/barn/ports.env", f"{PENS}/toolkit/ports.json", f"{PENS}/strawberrychips/ssot/ports.env", f"{PENS}/hermes/ssot/ports.env", f"{PENS}/olympus/product/tau/config/ports.env"):
+    try: reserved |= {int(x) for x in re.findall(r"\b(2\d{4})\b", open(f).read())}
+    except Exception: pass
+free = [p for p in range(lo, hi + 1) if p not in listen and p not in claims and p not in reserved]
+out = dict(conflicts=conf, dependency_refs=refs, declared_not_listening=down, free_sample=free[:20], listeners=len(listen), claims=len(claims))
+if J:
+    print(json.dumps(out, indent=2, default=list))
+else:
+    print(f"{'PORT':<6} {'LISTEN':<28} {'PITCHFORK':<26} CLAIMED BY")
+    for port in sorted(set(listen) | set(claims)):
+        if not ALL and not (lo <= port <= hi or port in claims): continue
+        L = listen.get(port); cl = claims.get(port, [])
+        print(f"{port:<6} {(L['proc']+'['+str(L['pid'])+']') if L else '-':<28} {(L['pf'] or '-') if L else '-':<26} " + ", ".join(sorted({c['daemon']+'('+c['via']+')' for c in cl})))
+    print(f"\nconflicts: {len(conf)}")
+    for c in conf: print(" *", c["kind"], c["port"], c.get("daemons") or c.get("claimants"), c.get("holder", ""), c.get("holder_pitchfork") or "")
+    for r in refs: print(" -", r["kind"], r["port"], r["claimants"], "->", r["holder"], r["holder_pitchfork"] or "")
+    for d in down: print(" ~", d["kind"], d["daemon"], d["port"])
+    print("free in range:", free[:12])
+sys.exit(1 if conf else 0)
