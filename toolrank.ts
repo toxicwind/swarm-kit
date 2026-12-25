@@ -11,6 +11,7 @@
 //     destructive tools; each result carries the call_with variant.
 // RUN: bun -i poc-tool-ranker.ts --seed 5 "take a screenshot of the tv"   [--k 8] [--refresh] [--budget 60] [--safe]
 import seedrandom from "seedrandom";
+import { fastMatroidDppSelect } from "../../../control-plane/product/alembun/src/dpp-matroid.ts";
 import { parseArgs } from "node:util";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -110,7 +111,13 @@ const callWith = (t: Tool) => DESTRUCT.test(t.name) ? "call_tool_destructive" : 
 let cand = [...fused.entries()].sort((x, y) => y[1] - x[1]).slice(0, 80).map(([id]) => catalog[id]).filter(Boolean) as Tool[];
 if (a.safe) cand = cand.filter(t => callWith(t) !== "call_tool_destructive");
 const lam = Number(a.lambda); const picked: Tool[] = []; const maxF = Math.max(...cand.map(t => fused.get(t.id) ?? 0), 1e-9);
-while (picked.length < Number(a.k) && cand.length) {
+if (a.dpp && cand.length) {
+  const res = fastMatroidDppSelect(
+    cand.map(t => ({ id: t.id, canonicalId: t.id, basin: t.server, vec: Array.from(vecs.get(t.id) ?? embed(docText(t))), payload: t })),
+    { k: Number(a.k), dim: D, basinCap: Number(a["basin-cap"] ?? 3), eps: 0.25, noveltyWeight: 0.35, noveltyDecay: 0.85, noiseAmp: 1e-4, rng },
+  );
+  for (const s of res.selected) if (s.payload) picked.push(s.payload);
+} else while (picked.length < Number(a.k) && cand.length) {
   let best = -1e9, bi = 0;
   cand.forEach((t, i) => { const rel = (fused.get(t.id) ?? 0) / maxF; const red = picked.length ? Math.max(...picked.map(p => cos(vecs.get(p.id) ?? embed(docText(p)), vecs.get(t.id) ?? embed(docText(t))) + (p.server === t.server ? 0.15 : 0))) : 0;
     const s = lam * rel - (1 - lam) * red + rng() * 1e-6; if (s > best) { best = s; bi = i; } });
